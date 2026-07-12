@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="OtusSocialNetwork.DbSeeder/OtusSocialNetwork.DbSeeder.csproj" />
+  <Project Path="OtusSocialNetwork\OtusSocialNetwork.csproj" />
+  <Project Path="SocialNetwork.Contracts/SocialNetwork.Contracts.csproj" />
+  <Project Path="SocialNetwork.FeedService/SocialNetwork.FeedService.csproj" />
+  <Project Path="SocialNetwork.PostSeeder/SocialNetwork.PostSeeder.csproj" />
+</Solution>
