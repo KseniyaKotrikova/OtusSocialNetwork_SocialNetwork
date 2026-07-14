@@ -1,7 +1,11 @@
 <Solution>
   <Project Path="OtusSocialNetwork.DbSeeder/OtusSocialNetwork.DbSeeder.csproj" />
   <Project Path="OtusSocialNetwork\OtusSocialNetwork.csproj" />
+  <Project Path="SocialNetwork.CelebrityWorker/SocialNetwork.CelebrityWorker.csproj" />
   <Project Path="SocialNetwork.Contracts/SocialNetwork.Contracts.csproj" />
+  <Project Path="SocialNetwork.DialogService/SocialNetwork.DialogService.csproj" />
+  <Project Path="SocialNetwork.FeedEventService/SocialNetwork.FeedEventService.csproj" />
   <Project Path="SocialNetwork.FeedService/SocialNetwork.FeedService.csproj" />
   <Project Path="SocialNetwork.PostSeeder/SocialNetwork.PostSeeder.csproj" />
+  <Project Path="SocialNetwork.Resharder/SocialNetwork.Resharder.csproj" />
 </Solution>
