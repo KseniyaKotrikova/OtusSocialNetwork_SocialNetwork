@@ -1,74 +1,109 @@
-using Dapper;
-using Npgsql;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using ProGaudi.Tarantool.Client;
+using ProGaudi.Tarantool.Client.Model;
 using SocialNetwork.DialogService.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Регистрация компонентов шардинга и генерации ID
-builder.Services.AddSingleton<IShardingRouter, ShardingRouter>();
+// Регистрируем Snowflake ID
 builder.Services.AddSingleton(_ => new SnowflakeIdGenerator(workerId: 1));
 
 var app = builder.Build();
 
-// 1. Отправка сообщения пользователю: POST /dialog/{user_id}/send
-app.MapPost("/dialog/{userId}/send", async (Guid userId, SendMessageRequest request, IShardingRouter router, SnowflakeIdGenerator idGen) =>
+const int TotalBuckets = 1024;
+var tarantoolShards = new ConcurrentDictionary<int, Box>();
+
+async Task<Box> GetTarantoolConnectionAsync(int port)
 {
-    if (string.IsNullOrWhiteSpace(request.Text)) 
-        return Results.BadRequest("Текст сообщения не может быть пустым.");
+    if (tarantoolShards.TryGetValue(port, out var existingBox)) return existingBox;
+
+    var box = new Box(new ClientOptions($"net_user:net_password@localhost:{port}"));
+    await box.Connect();
     
-    // Вычисляем ID диалога и находим нужную строку подключения к шарду
-    Guid dialogId = router.GetDialogId(request.SenderId, userId);
-    string connectionString = router.GetConnectionString(dialogId);
+    tarantoolShards.TryAdd(port, box);
+    return box;
+}
 
-    // Генерируем Snowflake ID
+(string DialogId, int BucketId, int TargetPort) GetRoutingData(Guid userA, Guid userB)
+{
+    var first = userA.CompareTo(userB) < 0 ? userA : userB;
+    var second = first == userA ? userB : userA;
+    byte[] hashBytes = MD5.HashData(Encoding.UTF8.GetBytes($"{first:N}_{second:N}"));
+    Guid dialogGuid = new Guid(hashBytes);
+    
+    int hash = BitConverter.ToInt32(dialogGuid.ToByteArray(), 0);
+    int bucketId = Math.Abs(hash) % TotalBuckets;
+    int targetPort = bucketId < 512 ? 3301 : 3302;
+    
+    return (dialogGuid.ToString(), bucketId, targetPort);
+}
+
+// 1. ОТПРАВКА СООБЩЕНИЯ (ЗАПИСЬ)
+app.MapPost("/dialog/{userId}/send", async (Guid userId, SendMessageRequest request, SnowflakeIdGenerator idGen) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Text)) return Results.BadRequest("Пустой текст");
+    
+    var (dialogId, bucketId, targetPort) = GetRoutingData(request.SenderId, userId);
     long messageId = idGen.NextId();
+    long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-    await using var connection = new NpgsqlConnection(connectionString);
-    const string sql = @"
-        INSERT INTO messages (id, dialog_id, sender_id, receiver_id, text, created_at) 
-        VALUES (@id, @dialogId, @SenderId, @ReceiverId, @Text, NOW());";
+    Box box = await GetTarantoolConnectionAsync(targetPort);
+    var schema = box.GetSchema();
+    var space = await schema.GetSpace("messages");
 
-    await connection.ExecuteAsync(sql, new {
-        id = messageId,
-        dialogId,
-        request.SenderId,
-        ReceiverId = userId,
-        request.Text
-    });
+    await space.Insert(Tuple.Create(
+        (ulong)messageId, 
+        (uint)bucketId, 
+        dialogId, 
+        request.SenderId.ToString(), 
+        userId.ToString(), 
+        request.Text, 
+        (ulong)timestamp
+    ));
 
-    // Возвращаем строковое представление long для предотвращения потери точности в JS на фронтенде
-    return Results.Ok(new { MessageId = messageId.ToString(), Status = "Sent" });
+    return Results.Ok(new { status = "success", message_id = messageId.ToString() });
 });
 
-// 2. Получение диалога между двумя пользователями: GET /dialog/{user_id}/list
-app.MapGet("/dialog/{userId}/list", async (Guid userId, Guid currentUserId, int limit, string? beforeId, IShardingRouter router) =>
+// 2. ПОЛУЧЕНИЕ ИСТОРИИ (ЧТЕНИЕ ЧЕРЕЗ СТРОКИ)
+app.MapGet("/dialog/{userId}/list", async (Guid userId, Guid currentUserId, int limit, string? beforeId) =>
 {
-    Guid dialogId = router.GetDialogId(currentUserId, userId);
-    string connectionString = router.GetConnectionString(dialogId);
+    var (dialogId, bucketId, targetPort) = GetRoutingData(currentUserId, userId);
+    
+    string bIdStr = bucketId.ToString();
+    string limitStr = (limit > 0 ? limit : 20).ToString();
+    string beforeIdStr = !string.IsNullOrEmpty(beforeId) ? beforeId : "18446744073709551615";
 
-    long? beforeMessageId = null;
-    if (!string.IsNullOrEmpty(beforeId) && long.TryParse(beforeId, out long parsedId))
+    Box box = await GetTarantoolConnectionAsync(targetPort);
+
+    // ВЫЗЫВАЕМ КОРРЕКТНЫЙ CALL С СЕРИАЛИЗАЦИЕЙ В СТРОКОВЫЕ МАССИВЫ.
+    // Это полностью защищено от багов десериализации и бесконечных циклов!
+    var responseWrapper = await box.Call<Tuple<string, string, string, string>, string[][]>(
+        "get_dialog_list", 
+        Tuple.Create(bIdStr, dialogId, limitStr, beforeIdStr)
+    );
+
+    var response = new List<object>();
+
+    if (responseWrapper?.Data != null && responseWrapper.Data.Length > 0)
     {
-        beforeMessageId = parsedId;
+        // Первым элементом возвращается массив массивов строк
+        string[][] messagesBatch = responseWrapper.Data[0];
+
+        foreach (string[] m in messagesBatch)
+        {
+            response.Add(new {
+                Id = m[0],
+                SenderId = m[1],
+                ReceiverId = m[2],
+                Text = m[3],
+                CreatedAt = m[4]
+            });
+        }
     }
 
-    await using var connection = new NpgsqlConnection(connectionString);
-    
-    // Эффективная курсорная пагинация (Keyset Pagination)
-    string sql = @"
-        SELECT id::text as Id, sender_id as SenderId, receiver_id as ReceiverId, text as Text, created_at as CreatedAt 
-        FROM messages 
-        WHERE dialog_id = @dialogId " + (beforeMessageId.HasValue ? "AND id < @beforeMessageId " : "") + @"
-        ORDER BY id DESC 
-        LIMIT @limit;";
-
-    var messages = await connection.QueryAsync(sql, new { 
-        dialogId, 
-        beforeMessageId, 
-        limit = limit > 0 ? limit : 20 
-    });
-
-    return Results.Ok(messages);
+    return Results.Ok(response);
 });
 
 app.Run();

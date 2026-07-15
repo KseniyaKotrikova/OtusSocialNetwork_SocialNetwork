@@ -1,33 +1,29 @@
 version: '3.8'
 
 services:
+  # In-Memory Хранилище: Шард 1
   dialog-shard-1:
-    image: postgres:15-alpine
-    container_name: dialog_shard_1
-    environment:
-      POSTGRES_DB: dialog_shard_1
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: my_pass
+    image: tarantool/tarantool:2.11
+    container_name: dialog_tarantool_shard_1
     ports:
-      - "5441:5432"
+      - "3301:3301" # Внешний порт 3301
     volumes:
-      - shard1-data:/var/lib/postgresql/data
-      # Мапим ваш локальный файл в системную папку контейнера 1
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - shard1-data:/var/lib/tarantool
+      # Автоматически монтируем скрипт инициализации схем и UDF процедур
+      - ./init.lua:/opt/tarantool/init.lua
+    command: tarantool /opt/tarantool/init.lua
 
+  # In-Memory Хранилище: Шард 2
   dialog-shard-2:
-    image: postgres:15-alpine
-    container_name: dialog_shard_2
-    environment:
-      POSTGRES_DB: dialog_shard_2
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: my_pass
+    image: tarantool/tarantool:2.11
+    container_name: dialog_tarantool_shard_2
     ports:
-      - "5442:5432"
+      - "3302:3301" # Внешний порт 3302 (внутри контейнера стандартный 3301)
     volumes:
-      - shard2-data:/var/lib/postgresql/data
-      # Мапим ваш локальный файл в системную папку контейнера 2
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - shard2-data:/var/lib/tarantool
+      # Монтируем тот же самый скрипт инициализации на второй шард
+      - ./init.lua:/opt/tarantool/init.lua
+    command: tarantool /opt/tarantool/init.lua
 
 volumes:
   shard1-data:
